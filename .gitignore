@@ -13,6 +13,7 @@ __pycache__/
 # *_hierarchical.json
 # *_graph.json
 
+
 # IDE
 .vscode/
 .idea/
