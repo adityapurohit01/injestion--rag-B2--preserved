@@ -29,6 +29,7 @@ class ParserContext:
     current_topic: Optional[Topic] = None
     current_example: Optional[Example] = None
     current_exercise: Optional[Exercise] = None
+    extracted_chapters: List[Chapter] = field(default_factory=list)
     sequence_counter: int = 0
     
     def reset_sequence(self):
@@ -72,6 +73,7 @@ class HierarchicalParser:
             'summary': re.compile(r'^(\d+)\.(\d+)\s+Summary', re.IGNORECASE),
             'question_num': re.compile(r'^(\d+)\.\s+(.+)', re.MULTILINE),
             'figure_ref': re.compile(r'Fig\.?\s*(\d+\.?\d*)', re.IGNORECASE),
+            'chapter': re.compile(r'^Chapter\s+(\d+)\s*[:\.]?\s*(.*)$', re.IGNORECASE | re.MULTILINE),
         }
         
         # Asset registry
@@ -103,13 +105,14 @@ class HierarchicalParser:
         # Initialize Context
         ctx = ParserContext()
         
-        # Initialize Chapter (Hardcoded for single chapter PDF support for now)
+        # Initialize Chapter (Default to filename, support single chapter PDF)
+        default_name = os.path.splitext(source_name)[0].replace('_', ' ').replace('-', ' ').title()
         ctx.current_chapter = Chapter(
-            id="ch_9",
-            number=9,
-            name="SOME APPLICATIONS OF TRIGONOMETRY",
+            id="ch_1",
+            number=1,
+            name=default_name,
             page_start=1,
-            page_end=10
+            page_end=1
         )
         
         current_page = 1
@@ -123,7 +126,9 @@ class HierarchicalParser:
                 continue
                 
             # Dispatch to handlers
-            if self._is_summary(text):
+            if self._is_chapter(text):
+                self._handle_chapter(text, page, ctx)
+            elif self._is_summary(text):
                 self._handle_summary(text, page, ctx)
             elif self._is_exercise(text):
                 self._handle_exercise(text, page, ctx)
@@ -136,19 +141,31 @@ class HierarchicalParser:
                 
         # Finalize
         ctx.close_containers()
-        if ctx.current_chapter.topics:
-            ctx.current_chapter.page_end = max(t.page_end for t in ctx.current_chapter.topics)
+        
+        # Add the last chapter
+        if ctx.current_chapter:
+             if ctx.current_chapter.topics:
+                ctx.current_chapter.page_end = max(t.page_end for t in ctx.current_chapter.topics)
+             else:
+                ctx.current_chapter.page_end = current_page
+             ctx.extracted_chapters.append(ctx.current_chapter)
             
         # VLM Descriptions
         self._generate_asset_descriptions()
+        
+        # Generate Embeddings (for all chapters)
+        # Note: _generate_embeddings iterates document.chapters, so we need to set them first.
             
         return HierarchicalDocument(
             source_file=source_name,
-            chapters=[ctx.current_chapter],
+            chapters=ctx.extracted_chapters,
             all_assets=self.all_assets
         )
 
     # --- Matchers ---
+    def _is_chapter(self, text: str) -> bool:
+        return bool(self.patterns['chapter'].match(text))
+
     def _is_summary(self, text: str) -> bool:
         return bool(self.patterns['summary'].match(text))
 
@@ -163,6 +180,27 @@ class HierarchicalParser:
         return bool(self.patterns['example'].match(text))
 
     # --- Handlers ---
+
+    def _handle_chapter(self, text: str, page: int, ctx: ParserContext):
+        match = self.patterns['chapter'].match(text)
+        ctx.close_containers()
+        
+        # If current chapter has content, save it
+        if ctx.current_chapter and (ctx.current_chapter.topics or ctx.current_chapter.exercises or ctx.current_chapter.summary):
+            ctx.current_chapter.page_end = page
+            ctx.extracted_chapters.append(ctx.current_chapter)
+            
+        # Start new chapter
+        new_num = int(match.group(1))
+        new_name = match.group(2).strip() or f"Chapter {new_num}"
+        
+        ctx.current_chapter = Chapter(
+            id=f"ch_{new_num}",
+            number=new_num,
+            name=new_name,
+            page_start=page,
+            page_end=page
+        )
 
     def _handle_summary(self, text: str, page: int, ctx: ParserContext):
         match = self.patterns['summary'].match(text)
@@ -191,7 +229,7 @@ class HierarchicalParser:
         ctx.reset_sequence()
 
     def _handle_topic(self, text: str, page: int, ctx: ParserContext):
-        if ctx.current_exercise: return  # Don't break exercise context for topics
+
         
         match = self.patterns['topic'].match(text)
         ctx.close_topic_level()

@@ -2,7 +2,7 @@
 Data types for hierarchical content structure.
 Defines the strict hierarchy: Chapter -> Topic -> Example/Exercise -> Content
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from typing import List, Optional, Dict, Any
 from enum import Enum
 
@@ -150,5 +150,4 @@ class HierarchicalDocument:
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to serializable dictionary"""
-        import dataclasses
-        return dataclasses.asdict(self)
+        return asdict(self)

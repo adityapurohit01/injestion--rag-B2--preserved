@@ -2,6 +2,7 @@
 Embedding client using OpenRouter API for text-embedding-3-large.
 """
 import os
+import time
 from typing import List
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -42,15 +43,19 @@ class EmbeddingClient:
         if not text:
             return [0.0] * self.dimensions
         
-        try:
-            response = self.client.embeddings.create(
-                input=text,
-                model=self.model
-            )
-            return response.data[0].embedding
-        except Exception as e:
-            print(f"Embedding error: {e}")
-            return [0.0] * self.dimensions
+        for attempt in range(3):
+            try:
+                response = self.client.embeddings.create(
+                    input=text,
+                    model=self.model
+                )
+                return response.data[0].embedding
+            except Exception as e:
+                if attempt == 2:
+                    print(f"Embedding error: {e}")
+                    return [0.0] * self.dimensions
+                time.sleep(1)
+        return [0.0] * self.dimensions
     
     def get_embeddings_batch(self, texts: List[str], batch_size: int = 50) -> List[List[float]]:
         """Generate embeddings for multiple texts in batches"""
@@ -67,24 +72,28 @@ class EmbeddingClient:
                 all_embeddings.extend([[0.0] * self.dimensions] * len(batch))
                 continue
             
-            try:
-                response = self.client.embeddings.create(
-                    input=[t for _, t in valid_batch],
-                    model=self.model
-                )
-                
-                # Map results back to original positions
-                result_map = {valid_batch[j][0]: response.data[j].embedding 
-                              for j in range(len(valid_batch))}
-                
-                for idx in range(len(batch)):
-                    if idx in result_map:
-                        all_embeddings.append(result_map[idx])
-                    else:
-                        all_embeddings.append([0.0] * self.dimensions)
-                        
-            except Exception as e:
-                print(f"Batch embedding error at index {i}: {e}")
-                all_embeddings.extend([[0.0] * self.dimensions] * len(batch))
+            for attempt in range(3):
+                try:
+                    response = self.client.embeddings.create(
+                        input=[t for _, t in valid_batch],
+                        model=self.model
+                    )
+                    
+                    # Map results back to original positions
+                    result_map = {valid_batch[j][0]: response.data[j].embedding 
+                                  for j in range(len(valid_batch))}
+                    
+                    for idx in range(len(batch)):
+                        if idx in result_map:
+                            all_embeddings.append(result_map[idx])
+                        else:
+                            all_embeddings.append([0.0] * self.dimensions)
+                    break # Success
+                    
+                except Exception as e:
+                    if attempt == 2:
+                        print(f"Batch embedding error at index {i}: {e}")
+                        all_embeddings.extend([[0.0] * self.dimensions] * len(batch))
+                    time.sleep(1)
         
         return all_embeddings

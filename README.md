@@ -1,109 +1,195 @@
-# Hierarchical Math-RAG System 📚
+# Hierarchical Math-RAG System
 
-A specialized RAG (Retrieval-Augmented Generation) system designed for math textbooks. It preserves the hierarchical structure of mathematical content (Chapters → Topics → Examples) and implements "Smart Figure Retrieval" for conceptual understanding.
+A production-ready Retrieval-Augmented Generation (RAG) system for math textbooks using **PostgreSQL + Qdrant** hybrid architecture.
 
-## 🏗️ System Architecture
+## Architecture
 
-The system is built on a modular pipeline architecture:
-
-```mermaid
-graph TD
-    PDF[Input PDF] --> Parser[Hierarchical Parser]
-    Parser --> |Extracts| Text[Text Content]
-    Parser --> |Crops| Images[Visual Assets]
-    
-    Text --> Structure[Hierarchical JSON]
-    Images --> VLM[VLM Client]
-    VLM --> |Describes| Captions[Image Descriptions]
-    
-    Structure --> Graph[Graph Builder]
-    Captions --> Graph
-    
-    Graph --> KG[Knowledge Graph]
-    KG --> Retrieval[Retrieval Engine]
-    Retrieval --> UI[Streamlit App]
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     Streamlit Frontend                           │
+│                        (app.py)                                  │
+└─────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                  Hybrid Retrieval Engine                         │
+│               (src/retrieval_engine.py)                          │
+│                                                                  │
+│    Entity Detection → Scoped Retrieval → Vector Search          │
+└─────────────────────────────────────────────────────────────────┘
+                    │                    │
+                    ▼                    ▼
+┌──────────────────────────┐  ┌──────────────────────────────────┐
+│      PostgreSQL          │  │           Qdrant                 │
+│                          │  │                                  │
+│  • Chapters              │  │  • Vector embeddings             │
+│  • Topics                │  │  • Semantic similarity search    │
+│  • Examples              │  │  • Payload filtering             │
+│  • Exercises/Questions   │  │                                  │
+│  • Assets metadata       │  │                                  │
+│  • Content chunks        │  │                                  │
+└──────────────────────────┘  └──────────────────────────────────┘
 ```
 
-## 🔄 Data Flow Pipeline
+## Features
 
-### 1. **Ingestion & Parsing** (`src/parser.py`)
-- **Input:** Raw PDF textbook.
-- **Process:**
-  - **Layout Analysis:** Uses `Docling` to identify text blocks, tables, and headers.
-  - **Hierarchy Detection:** Regex-based state machine identifies structure (Chapters, Topics, Examples, Exercises).
-  - **Asset Extraction:** 
-    - Detects figure mentions (e.g., "Fig 9.1").
-    - Uses `PyMuPDF` to render and crop the corresponding visual area.
-    - Saves images to `assets/` directory.
+- **Hierarchical Parsing**: Extracts Chapter → Topic → Example/Exercise → Content structure
+- **VLM Image Analysis**: Uses Qwen VL to generate detailed image descriptions
+- **Scoped Retrieval**: "Box method" returns ONLY content belonging to requested entity
+- **Hybrid Search**: Combines semantic vectors (Qdrant) with relational queries (PostgreSQL)
+- **Production Ready**: Proper database connections, error handling, and scalability
 
-### 2. **Enrichment** (`src/vlm_client.py`)
-- **Process:**
-  - Each extracted image is sent to a Vision-Language Model (VLM).
-  - Generates a semantic description of the mathematical diagram (e.g., "A right-angled triangle showing angle of elevation...").
-  - These descriptions are critical for semantic search.
+## Prerequisites
 
-### 3. **Graph Construction** (`src/graph_builder.py`)
-- **Process:** Converts hierarchical JSON into a directed graph (NetworkX).
-- **Nodes:** Chapters, Topics, Examples, Text Chunks, Images, Formulas.
-- **Relationships:**
-  - `HAS_TOPIC`, `OWNS_CONTENT`, `HAS_EXAMPLE` (Structural).
-  - `HAS_TEXT`, `HAS_IMAGE`, `HAS_FORMULA` (Type-based).
-  - `REFERENCES` (Content → Asset links).
-
-### 4. **Retrieval Engine** (`src/retrieval_engine.py`)
-- **Strict Scoping:** Queries like "Example 1" retrieve *only* content within that specific example's subgraph.
-- **Concept Search:** Queries like "angle of elevation" trigger **Smart Figure Retrieval**:
-  - Semantic search over VLM descriptions.
-  - Returns top figures with similarity > 0.45.
-  - Distinguishes between "in-book" concepts (show figures) and "out-of-book" questions (no figures).
-
-## 🖼️ Image Extraction Pipeline Details
-
-The image extraction is a multi-step process designed for high accuracy:
-
-1. **Text Trigger:** Parser scans for text patterns like `Fig. 1.2`, `Figure 9.3`.
-2. **Bounding Box Proposal:** 
-   - Identifies the visual zone immediately *above* or *below* the caption.
-   - Uses heuristics to avoid cropping text.
-3. **High-Res Rendering:** 
-   - Uses `PyMuPDF` (Fitz) to render the PDF page at 300 DPI.
-   - Precision cropping based on calculated coordinates.
-4. **VLM Description:** 
-   - Validates the image content using AI.
-   - Generates a textual description for the search index.
-
-## 🚀 Usage
-
-### Installation
-```bash
-pip install -r requirements.txt
-```
-
-### Configuration
-1. Create `.env` file:
+1. **PostgreSQL Database**
    ```bash
-   OPENROUTER_API_KEY=your_key_here
+   # Local installation (Ubuntu/Debian)
+   sudo apt install postgresql postgresql-contrib
+   
+   # Create database
+   sudo -u postgres createdb math_rag
    ```
 
-### Running the Pipeline
-process a textbook:
+2. **Qdrant Vector Database**
+   ```bash
+   # Using Docker (recommended)
+   docker run -p 6333:6333 -v $(pwd)/qdrant_storage:/qdrant/storage qdrant/qdrant
+   ```
+
+3. **OpenRouter API Key** for embeddings and LLM
+
+## Installation
+
 ```bash
-python main.py math_textbook.pdf
+# Clone repository
+git clone https://github.com/your-repo/math-rag.git
+cd math-rag
+
+# Create virtual environment
+python -m venv .venv
+source .venv/bin/activate  # Linux/Mac
+# .venv\Scripts\activate   # Windows
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Configure environment
+cp .env.example .env
+# Edit .env with your credentials
 ```
 
-### interacting with the AI
-Start the web interface:
+## Configuration
+
+Edit `.env` file:
+
+```bash
+# Required
+OPENROUTER_API_KEY=your_openrouter_api_key
+
+# PostgreSQL (adjust for your setup)
+DATABASE_URL=postgresql://postgres:password@localhost:5432/math_rag
+
+# Qdrant (local Docker or Qdrant Cloud)
+QDRANT_URL=http://localhost:6333
+QDRANT_API_KEY=  # Only for Qdrant Cloud
+```
+
+## Usage
+
+### 1. Process PDF
+
+```bash
+python main.py MATH_PDF.pdf
+```
+
+This will:
+- Extract figures (13 images)
+- Parse hierarchical structure
+- Generate VLM descriptions for images
+- Generate text embeddings
+- Save to `MATH_PDF_hierarchical.json`
+
+### 2. Ingest to Databases
+
+```bash
+python -m src.ingestion
+```
+
+This will:
+- Create PostgreSQL tables
+- Insert relational data (chapters, topics, etc.)
+- Upload vectors to Qdrant
+
+### 3. Run Web Interface
+
 ```bash
 streamlit run app.py
 ```
 
-## 📂 Project Structure
+## Database Schema
 
-- `src/parser.py`: Core PDF parsing logic.
-- `src/retrieval_engine.py`: Hybrid search (BM25 + Vector) retrieval logic.
-- `src/graph_builder.py`: Knowledge graph construction.
-- `src/structure_types.py`: Data models (Pydantic/Dataclasses).
-- `src/vlm_client.py`: Interface for Vision-Language Models.
-- `src/embedding_client.py`: Interface for text embeddings.
-- `app.py`: Streamlit frontend.
-- `main.py`: CLI entry point.
+### PostgreSQL Tables
+
+| Table | Purpose |
+|-------|---------|
+| `chapters` | Book chapters with page ranges |
+| `topics` | Sections within chapters |
+| `examples` | Worked examples with content |
+| `exercises` | Exercise sets |
+| `questions` | Individual exercise questions |
+| `summaries` | Chapter summaries |
+| `content_chunks` | Text chunks with Qdrant point IDs |
+| `assets` | Images/figures with VLM descriptions |
+
+### Qdrant Collection
+
+- **Name**: `math_rag_vectors`
+- **Vector Size**: 3072 (text-embedding-3-large)
+- **Indexed Fields**: `parent_type`, `parent_id`, `content_type`
+
+## Project Structure
+
+```
+B2/
+├── app.py                 # Streamlit web interface
+├── main.py                # CLI entry point
+├── requirements.txt       # Python dependencies
+├── .env.example           # Environment template
+├── assets/                # Extracted images
+├── src/
+│   ├── database.py        # DB connection management
+│   ├── models.py          # SQLAlchemy ORM models
+│   ├── parser.py          # PDF parser
+│   ├── ingestion.py       # Hybrid ingestion
+│   ├── retrieval_engine.py # Hybrid RAG engine
+│   ├── embedding_client.py # OpenRouter embeddings
+│   ├── vlm_client.py      # Vision-Language Model
+│   ├── graph_builder.py   # (Legacy) NetworkX graph
+│   └── structure_types.py # Data classes
+└── MATH_PDF_hierarchical.json  # Parsed document
+```
+
+## Query Examples
+
+```
+"Explain Example 1"           → Scoped retrieval of Example 1 content + figures
+"Show Exercise 9.1 questions" → List all questions from Exercise 9.1
+"What is angle of elevation?" → Semantic search + parent expansion
+"Question 11 from Exercise 9.1" → Specific question with its figure
+```
+
+## Tech Stack
+
+| Component | Technology |
+|-----------|------------|
+| Frontend | Streamlit |
+| Relational DB | PostgreSQL |
+| Vector DB | Qdrant |
+| Embeddings | OpenAI text-embedding-3-large |
+| VLM | Qwen2.5-VL-72B |
+| LLM | DeepSeek V3.2 |
+| PDF Parsing | Docling + PyMuPDF |
+
+## License
+
+MIT License

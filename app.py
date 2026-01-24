@@ -1,16 +1,15 @@
 """
 Streamlit web interface for Hierarchical Math-RAG.
+Uses PostgreSQL + Qdrant hybrid backend.
 """
 import streamlit as st
 import os
 import sys
-import json
-import networkx as nx
 
 # Add src to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.retrieval_engine import RetrievalEngine
+from src.retrieval_engine import HybridRetrievalEngine
 
 
 # Page config
@@ -24,13 +23,11 @@ st.set_page_config(
 @st.cache_resource
 def get_engine():
     """Initialize retrieval engine (cached)"""
-    data_path = os.getenv("DATA_PATH", "MATH_PDF_hierarchical.json")
-    graph_path = os.getenv("GRAPH_PATH", "MATH_PDF_graph.json")
-    
-    if not os.path.exists(data_path) or not os.path.exists(graph_path):
+    try:
+        return HybridRetrievalEngine()
+    except Exception as e:
+        st.error(f"Failed to initialize engine: {e}")
         return None
-    
-    return RetrievalEngine(data_path, graph_path)
 
 
 def display_asset(asset: dict):
@@ -41,86 +38,58 @@ def display_asset(asset: dict):
         st.info(f"📷 {asset['caption']}")
 
 
-def visualize_graph(engine, entity_id: str = None):
-    """Visualize knowledge graph or subgraph"""
-    import matplotlib.pyplot as plt
-    
-    graph = engine.graph
-    
-    if entity_id and entity_id in graph:
-        # Get subgraph around entity
-        nodes = {entity_id}
-        for _, target in graph.out_edges(entity_id):
-            nodes.add(target)
-        for source, _ in graph.in_edges(entity_id):
-            nodes.add(source)
-        subgraph = graph.subgraph(nodes)
-    else:
-        # Show overview (just top-level nodes)
-        top_nodes = [n for n, d in graph.nodes(data=True) 
-                     if d.get('type') in ['chapter', 'topic', 'example', 'exercise']][:20]
-        subgraph = graph.subgraph(top_nodes)
-    
-    # Create visualization
-    fig, ax = plt.subplots(figsize=(10, 6))
-    
-    # Color by type
-    color_map = {
-        'chapter': '#e1f5fe',
-        'topic': '#fff3e0',
-        'example': '#e8f5e9',
-        'exercise': '#fce4ec',
-        'content': '#f5f5f5',
-        'asset': '#fff9c4'
-    }
-    
-    colors = [color_map.get(graph.nodes[n].get('type', 'content'), '#ffffff') 
-              for n in subgraph.nodes()]
-    
-    pos = nx.spring_layout(subgraph, seed=42)
-    nx.draw(subgraph, pos, ax=ax, with_labels=True, node_color=colors,
-            node_size=1500, font_size=8, font_weight='bold',
-            edge_color='#cccccc', arrows=True)
-    
-    st.pyplot(fig)
-
-
 def main():
     st.title("📚 Math Tutor AI")
-    st.markdown("*Hierarchical RAG with Strict Asset Scoping*")
+    st.markdown("*Hierarchical RAG with PostgreSQL + Qdrant*")
     
     # Initialize engine
     engine = get_engine()
     
     if engine is None:
-        st.error("⚠️ Data files not found. Please run the pipeline first:")
-        st.code("python main.py MATH_PDF.pdf", language="bash")
+        st.error("⚠️ Database connection failed. Please check your configuration:")
+        st.code("""
+# Required in .env:
+QDRANT_URL=http://localhost:6333
+OPENROUTER_API_KEY=your_api_key
+
+# Optional PostgreSQL (SQLite used if not set):
+# DATABASE_URL=postgresql://user:password@localhost:5432/math_rag
+        """, language="bash")
+        st.info("Run the pipeline first with: `python main.py MATH_PDF.pdf && python -m src.ingestion`")
         return
     
     # Sidebar - Navigation
     with st.sidebar:
         st.header("📖 Content Browser")
         
+        # List chapters
+        st.subheader("Chapters")
+        try:
+            chapters = engine.get_all_chapters()
+            for ch in chapters:
+                st.write(f"**Ch {ch['number']}**: {ch['name']}")
+        except Exception as e:
+            st.warning(f"Could not load chapters: {e}")
+        
         # List examples
         st.subheader("Examples")
-        examples = engine.get_all_examples()
-        for ex in examples:
-            if st.button(f"Example {ex['number']}", key=f"ex_{ex['id']}"):
-                st.session_state.selected_entity = ex['id']
+        try:
+            examples = engine.get_all_examples()
+            for ex in examples:
+                if st.button(f"Example {ex['number']}", key=f"ex_{ex['id']}"):
+                    st.session_state.selected_entity = ex['id']
+        except Exception as e:
+            st.warning(f"Could not load examples: {e}")
         
         # List exercises
         st.subheader("Exercises")
-        exercises = engine.get_all_exercises()
-        for ex in exercises:
-            if st.button(f"Exercise {ex['number']}", key=f"exer_{ex['id']}"):
-                st.session_state.selected_entity = ex['id']
-        
-        st.divider()
-        
-        # Show graph option
-        if st.checkbox("Show Knowledge Graph"):
-            st.subheader("Graph View")
-            visualize_graph(engine, st.session_state.get('selected_entity'))
+        try:
+            exercises = engine.get_all_exercises()
+            for ex in exercises:
+                if st.button(f"Exercise {ex['number']}", key=f"exer_{ex['id']}"):
+                    st.session_state.selected_entity = ex['id']
+        except Exception as e:
+            st.warning(f"Could not load exercises: {e}")
     
     # Main area - Chat
     st.header("💬 Ask Me Anything")
@@ -152,14 +121,16 @@ def main():
         # Get response
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                result = engine.ask_tutor(prompt)
+                try:
+                    result = engine.ask_tutor(prompt)
+                except Exception as e:
+                    result = {"answer": f"Error: {e}", "assets": [], "entity_target": None}
             
             st.markdown(result["answer"])
             
             # Show scoped assets
             if result.get("assets"):
-                st.subheader("📷 Figures for This Section")
-                st.caption("*These assets belong ONLY to the requested content*")
+                st.subheader("📷 Related Figures")
                 
                 cols = st.columns(min(3, len(result["assets"])))
                 for i, asset in enumerate(result["assets"]):
@@ -194,8 +165,8 @@ def main():
             st.rerun()
     
     with col3:
-        if st.button("📝 Show Exercise 9.1"):
-            st.session_state.messages.append({"role": "user", "content": "Show Exercise 9.1 questions"})
+        if st.button("📝 Show Exercises"):
+            st.session_state.messages.append({"role": "user", "content": "Show all exercise questions"})
             st.rerun()
     
     with col4:
