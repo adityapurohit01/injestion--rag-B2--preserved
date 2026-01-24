@@ -1,577 +1,464 @@
 """
-Retrieval Engine with Strict Scoping
-Implements the "Box" method for scoped content retrieval.
+Hybrid Retrieval Engine
+Combines PostgreSQL (structure/metadata) with Qdrant (vector search).
 """
-import json
-import numpy as np
+import re
 from typing import List, Dict, Any, Optional, Tuple
-from rank_bm25 import BM25Okapi
-import networkx as nx
 
-from .graph_builder import GraphBuilder
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+from qdrant_client.http import models
+
+from .database import DatabaseConfig, get_qdrant
+from .models import Chapter, Topic, Example, Exercise, Question, Asset, ContentChunk
 from .vlm_client import VLMClient
 from .embedding_client import EmbeddingClient
 
 
-class RetrievalEngine:
+class HybridRetrievalEngine:
     """
-    RAG engine that respects hierarchical boundaries.
-    When asked about "Example 1", retrieves ONLY Example 1's content.
+    Production-ready RAG engine using PostgreSQL + Qdrant.
+    - PostgreSQL: Entity lookups, hierarchical queries, metadata
+    - Qdrant: Semantic vector search
     """
     
-    def __init__(self, data_path: str, graph_path: str):
+    COLLECTION_NAME = "math_rag_vectors"
+    
+    def __init__(self):
+        self.qdrant = get_qdrant()
         self.vlm_client = VLMClient()
         self.embedding_client = EmbeddingClient()
         
-        # Load hierarchical data
-        with open(data_path, 'r', encoding='utf-8') as f:
-            self.data = json.load(f)
-        
-        # Load graph
-        self.graph_builder = GraphBuilder()
-        self.graph = self.graph_builder.load_graph(graph_path)
-        
-        # Build search indices
-        self._build_indices()
-        
         # Entity patterns for intent detection
         self.entity_patterns = {
-            'example': r'(?:example|ex)\.?\s*(\d+)',  # Matches 'example 1', 'ex 1'
-            'exercise': r'(?:exercise|excercise|ex)\s*(\d+\.?\d*)', # Matches 'exercise 9.1', 'excercise 9.1'
-            'question': r'(?:question|q)\.?\s*(\d+)', # Matches 'question 1', 'q1', 'q 1'
-            'topic': r'(\d+\.\d+)\s', # Matches '9.1 '
-            'figure': r'(?:fig|figure)\.?\s*([\d.]+)',  # Matches 'fig 9.4', 'figure 9.4'
+            'example': r'(?:example|ex)\.?\s*(\d+)',
+            'exercise': r'(?:exercise|excercise|ex)\s*(\d+\.?\d*)',
+            'question': r'(?:question|q)\.?\s*(\d+)',
+            'topic': r'(\d+\.\d+)\s',
+            'figure': r'(?:fig|figure)\.?\s*([\d.]+)',
         }
     
-    def _build_indices(self):
-        """Build BM25 and vector indices for search"""
-        self.chunks = []
-        self.chunk_texts = []
-        self.chunk_embeddings = []
-        
-        # Flatten content for search
-        for chapter in self.data.get('chapters', []):
-            for topic in chapter.get('topics', []):
-                for content in topic.get('content', []):
-                    self._add_to_index(content, topic['id'])
-                
-                for example in topic.get('examples', []):
-                    for content in example.get('content', []):
-                        self._add_to_index(content, example['id'])
-                        
-            # Add exercises to index (crucial for general search!)
-            for exercise in chapter.get('exercises', []):
-                for question in exercise.get('questions', []):
-                    # Questions behave like content chunks
-                    q_content = {
-                        'id': question['id'],
-                        'content': f"Question {question['number']}: {question['text']}",
-                        'type': 'text',                    # Question text is text type
-                        'category': 'question',            # Mark as question category
-                        'embedding': question.get('embedding'),
-                        'asset_id': question.get('figure_ref')
-                    }
-                    self._add_to_index(q_content, exercise['id'])
-                    
-        
-        # Build BM25 index
-        tokenized = [text.lower().split() for text in self.chunk_texts]
-        self.bm25 = BM25Okapi(tokenized)
-        
-        # Build vector matrix
-        embeddings = [c.get('embedding') for c in self.chunks]
-        # Handle missing embeddings (e.g. if questions lack them)
-        valid_embeddings = []
-        for emb in embeddings:
-             if emb and len(emb) == 3072:
-                 valid_embeddings.append(emb)
-             else:
-                 valid_embeddings.append([0.0] * self.embedding_client.dimensions)
-                 
-        self.embedding_matrix = np.array(valid_embeddings)
+    def _get_session(self) -> Session:
+        """Get a new database session"""
+        return DatabaseConfig.get_session()
     
-    def _add_to_index(self, content: Dict, parent_id: str):
-        """Add content to search index with chunk metadata"""
-        chunk = {
-            **content,
-            'parent_id': parent_id,
-            'chunk_type': content.get('type', 'text'),        # text, image, formula, table
-            'chunk_category': content.get('category', 'content')  # content, question, summary
-        }
-        self.chunks.append(chunk)
-        self.chunk_texts.append(content.get('content', ''))
-        self.chunk_embeddings.append(content.get('embedding', [0] * self.embedding_client.dimensions))
+    # ==================== Entity Detection ====================
     
-    def detect_entity_target(self, query: str) -> Optional[Tuple[str, str]]:
+    def detect_entity_target(self, query: str) -> Optional[Tuple[str, str, Optional[str]]]:
         """
         Detect if query targets a specific entity.
-        Returns (entity_type, entity_id) or None for general queries.
+        Returns (entity_type, entity_id, optional_sub_id) or None.
         """
-        import re
         query_lower = query.lower()
         
-        # Check for exercise reference first (e.g. 'exercise 9.1')
-        exercise_match = re.search(self.entity_patterns['exercise'], query_lower)
-        if exercise_match:
-            ex_num = exercise_match.group(1)
-            # Find the ID
-            for chapter in self.data.get('chapters', []):
-                for ex in chapter.get('exercises', []):
-                    if str(ex['number']) == str(ex_num):
-                         return ('exercise', ex['id']) # Target the whole exercise
+        # 1. Example
+        match = re.search(self.entity_patterns['example'], query_lower)
+        if match:
+            return ('example', f"example_{match.group(1)}", None)
         
-        # Check for specific question (e.g. 'q1')
-        question_match = re.search(self.entity_patterns['question'], query_lower)
-        if question_match:
-            q_num = int(question_match.group(1))
-            
-            # Contextual search: Did query mention specific exercise?
-            # "q1 of exercise 9.1" -> Check exercise 9.1
-            if exercise_match:
-                ex_num = exercise_match.group(1)
-                for chapter in self.data.get('chapters', []):
-                    for ex in chapter.get('exercises', []):
-                         if str(ex['number']) == str(ex_num):
-                             for q in ex.get('questions', []):
-                                 if q['number'] == q_num:
-                                     return ('question', q['id'])
-            
-            # Default: Search ANY exercise (or maybe first match?)
-            # "q1" might mean Example 1 or Exercise 1 Question 1?
-            # Prefer Questions.
-            for chapter in self.data.get('chapters', []):
-                for exercise in chapter.get('exercises', []):
-                    for q in exercise.get('questions', []):
-                        if q['number'] == q_num:
-                            return ('question', q['id'])
+        # 2. Exercise & Question combo
+        combo_match = re.search(
+            r'(?:question|q)\.?\s*(\d+).*(?:from|in|of|at)\s*(?:exercise\s*)?(\d+\.\d+)',
+            query_lower
+        )
+        if combo_match:
+            q_num = combo_match.group(1)
+            ex_num = combo_match.group(2)
+            return ('question', f"exercise_{ex_num}", q_num)
         
-        # Check for example reference
-        example_match = re.search(self.entity_patterns['example'], query_lower)
-        if example_match:
-            return ('example', f"example_{example_match.group(1)}")
-        
-        # Check for figure reference (e.g. 'fig 9.4', 'figure 9.4')
-        figure_match = re.search(self.entity_patterns['figure'], query_lower)
-        if figure_match:
-            fig_num = figure_match.group(1).rstrip('.')
-            # Find the asset with matching figure_number
-            for asset_id, asset_data in self.data.get('assets', {}).items():
-                if str(asset_data.get('figure_number')) == str(fig_num):
-                    return ('figure', asset_id)
+        # 3. Exercise
+        ex_match = re.search(self.entity_patterns['exercise'], query_lower)
+        if ex_match:
+            ex_id = f"exercise_{ex_match.group(1)}"
             
+            # Check for specific question
+            q_match = re.search(r'(?:question|q)\.?\s*(\d+)', query_lower)
+            if q_match:
+                return ('question', ex_id, q_match.group(1))
+            
+            return ('exercise', ex_id, None)
+        
+        # 4. Figure
+        fig_match = re.search(self.entity_patterns['figure'], query_lower)
+        if fig_match:
+            fig_num = fig_match.group(1).rstrip('.')
+            session = self._get_session()
+            try:
+                asset = session.query(Asset).filter(Asset.figure_number == fig_num).first()
+                if asset:
+                    return ('figure', asset.path, None)
+            finally:
+                session.close()
+        
         return None
     
-    def retrieve_structured_context(self, entity_id: str) -> Dict[str, Any]:
-        """
-        THE "BOX" METHOD
-        Retrieves ONLY content belonging to a specific entity.
-        No cross-contamination from other examples/questions.
-        """
-        if entity_id not in self.graph:
-            return {"error": f"Entity {entity_id} not found"}
-        
-        node_data = self.graph.nodes[entity_id]
-        entity_type = node_data.get('type')
-        
-        result = {
-            "entity_id": entity_id,
-            "entity_type": entity_type,
-            "title": node_data.get('title') or node_data.get('name', ''),
-            "text_content": [],
-            "assets": [],
-            "formulas": []
-        }
-        
-        # Get scoped content from graph
-        content_items = self.graph_builder.get_scoped_content(entity_id)
-        
-        for item in content_items:
-            if item['type'] in ['content', 'question']:
-                result['text_content'].append({
-                    'text': item['content'],
-                    'sequence': item['sequence']
-                })
-            elif item['type'] == 'asset':
-                result['assets'].append({
-                    'id': item['id'],
-                    'path': item['path'],
-                    'caption': item['caption']
-                })
-        
-        # Get ONLY owned assets
-        owned_assets = self.graph_builder.get_example_assets(entity_id)
-        existing_asset_ids = {a['id'] for a in result['assets']}
-        for asset in owned_assets:
-            if asset['id'] not in existing_asset_ids:
-                result['assets'].append(asset)
-        
-        # Sort by sequence
-        result['text_content'].sort(key=lambda x: x['sequence'])
-        
-        return result
+    # ==================== Structured Retrieval ====================
     
-    def hybrid_search(self, query: str, top_k: int = 5, alpha: float = 0.5) -> List[Dict]:
-        """Hybrid search combining BM25 and vector similarity"""
-        # BM25 scores
-        tokenized_query = query.lower().split()
-        bm25_scores = self.bm25.get_scores(tokenized_query)
+    def retrieve_structured_context(self, entity_id: str, sub_id: str = None) -> Dict[str, Any]:
+        """
+        THE "BOX" METHOD - Retrieves ONLY content belonging to a specific entity.
+        Uses PostgreSQL for structure, Qdrant for any vector-based filtering if needed.
+        """
+        session = self._get_session()
         
-        # Vector similarity
+        try:
+            result = {
+                "entity_id": entity_id,
+                "text_content": [],
+                "assets": [],
+                "formulas": []
+            }
+            
+            # Determine entity type from ID pattern
+            if entity_id.startswith("example_"):
+                example = session.query(Example).filter(Example.id == entity_id).first()
+                if not example:
+                    return {"error": f"Example {entity_id} not found"}
+                
+                # Get content chunks
+                chunks = session.query(ContentChunk).filter(
+                    ContentChunk.parent_type == "example",
+                    ContentChunk.parent_id == entity_id
+                ).order_by(ContentChunk.sequence).all()
+                
+                for chunk in chunks:
+                    result['text_content'].append({
+                        'text': chunk.text,
+                        'sequence': chunk.sequence
+                    })
+                
+                # Get all assets linked to this example via parent_id
+                assets = session.query(Asset).filter(
+                    Asset.parent_type == "example",
+                    Asset.parent_id == entity_id
+                ).all()
+                
+                for asset in assets:
+                    result['assets'].append(self._asset_to_dict(asset))
+                
+            elif entity_id.startswith("exercise_"):
+                exercise = session.query(Exercise).filter(Exercise.id == entity_id).first()
+                if not exercise:
+                    return {"error": f"Exercise {entity_id} not found"}
+                
+                # Get questions
+                questions = session.query(Question).filter(
+                    Question.exercise_id == entity_id
+                ).order_by(Question.number).all()
+                
+                target_figure_ref = None
+                
+                for q in questions:
+                    result['text_content'].append({
+                        'text': f"Question {q.number}: {q.text}",
+                        'sequence': q.number
+                    })
+                    
+                    # Check for specific question's figure ref
+                    if sub_id and str(q.number) == str(sub_id):
+                        target_figure_ref = q.figure_ref
+                
+                # Get assets for this exercise
+                if target_figure_ref:
+                    # Only get the referenced figure
+                    asset = session.query(Asset).filter(
+                        Asset.figure_number == target_figure_ref
+                    ).first()
+                    if asset:
+                        result['assets'].append(self._asset_to_dict(asset))
+                else:
+                    # Get all assets linked to this exercise's questions
+                    for q in questions:
+                        if q.figure_ref:
+                            asset = session.query(Asset).filter(
+                                Asset.figure_number == q.figure_ref
+                            ).first()
+                            if asset and self._asset_to_dict(asset) not in result['assets']:
+                                result['assets'].append(self._asset_to_dict(asset))
+            
+            elif entity_id.startswith("topic_"):
+                topic = session.query(Topic).filter(Topic.id == entity_id).first()
+                if not topic:
+                    return {"error": f"Topic {entity_id} not found"}
+                
+                # Get content chunks
+                chunks = session.query(ContentChunk).filter(
+                    ContentChunk.parent_type == "topic",
+                    ContentChunk.parent_id == entity_id
+                ).order_by(ContentChunk.sequence).all()
+                
+                for chunk in chunks:
+                    result['text_content'].append({
+                        'text': chunk.text,
+                        'sequence': chunk.sequence
+                    })
+            
+            return result
+            
+        finally:
+            session.close()
+    
+    def _asset_to_dict(self, asset: Asset) -> Dict:
+        """Convert Asset model to dict"""
+        return {
+            'path': asset.path,
+            'caption': asset.caption,
+            'vlm_description': asset.vlm_description,
+            'figure_number': asset.figure_number
+        }
+    
+    # ==================== Vector Search ====================
+    
+    def hybrid_search(self, query: str, top_k: int = 5) -> List[Dict]:
+        """Dense vector search using Qdrant"""
         query_embedding = self.embedding_client.get_embedding(query)
-        query_vec = np.array(query_embedding)
         
-        if self.embedding_matrix.shape[0] > 0:
-            norms = np.linalg.norm(self.embedding_matrix, axis=1) * np.linalg.norm(query_vec)
-            norms = np.where(norms == 0, 1, norms)
-            vector_scores = np.dot(self.embedding_matrix, query_vec) / norms
-        else:
-            vector_scores = np.zeros(len(self.chunks))
-        
-        # Normalize and combine
-        bm25_norm = (bm25_scores - bm25_scores.min()) / (bm25_scores.max() - bm25_scores.min() + 1e-6)
-        vector_norm = (vector_scores - vector_scores.min()) / (vector_scores.max() - vector_scores.min() + 1e-6)
-        
-        combined = alpha * vector_norm + (1 - alpha) * bm25_norm
-        
-        # Get top results
-        top_indices = np.argsort(combined)[::-1][:top_k]
+        search_result = self.qdrant.query_points(
+            collection_name=self.COLLECTION_NAME,
+            query=query_embedding,
+            limit=top_k
+        ).points
         
         results = []
-        for idx in top_indices:
+        for hit in search_result:
             results.append({
-                **self.chunks[idx],
-                'score': float(combined[idx])
+                'content': hit.payload.get('text'),
+                'type': hit.payload.get('content_type'),
+                'parent_type': hit.payload.get('parent_type'),
+                'parent_id': hit.payload.get('parent_id'),
+                'score': hit.score,
+                'payload': hit.payload
             })
         
         return results
     
-    def find_relevant_figures(self, query: str, top_k: int = 3, threshold: float = 0.3) -> List[Dict]:
-        """
-        Find figures relevant to a conceptual query using semantic search.
-        
-        Uses VLM descriptions of assets to find figures that match the query.
-        Returns top_k figures above the similarity threshold.
-        
-        Args:
-            query: The user's question or concept
-            top_k: Maximum number of figures to return (default 3)
-            threshold: Minimum similarity score (0-1) to include figure (default 0.3)
-        
-        Returns:
-            List of relevant assets with similarity scores
-        """
-        assets_data = self.data.get('assets', {})
-        if not assets_data:
-            return []
-        
-        # Get query embedding
-        query_embedding = self.embedding_client.get_embedding(query)
-        query_vec = np.array(query_embedding)
-        
-        scored_assets = []
-        
-        for asset_id, asset in assets_data.items():
-            # Combine caption and VLM description for semantic matching
-            description = f"{asset.get('caption', '')} {asset.get('vlm_description', '')}".strip()
-            if not description:
-                continue
-            
-            # Get embedding for asset description
-            desc_embedding = self.embedding_client.get_embedding(description)
-            desc_vec = np.array(desc_embedding)
-            
-            # Calculate cosine similarity
-            norm = np.linalg.norm(query_vec) * np.linalg.norm(desc_vec)
-            if norm > 0:
-                similarity = float(np.dot(query_vec, desc_vec) / norm)
-            else:
-                similarity = 0.0
-            
-            if similarity >= threshold:
-                scored_assets.append({
-                    'id': asset_id,
-                    'path': asset.get('path'),
-                    'caption': asset.get('caption', ''),
-                    'vlm_description': asset.get('vlm_description', ''),
-                    'figure_number': asset.get('figure_number'),
-                    'score': similarity
-                })
-        
-        # Sort by similarity score descending and return top_k
-        scored_assets.sort(key=lambda x: x['score'], reverse=True)
-        return scored_assets[:top_k]
-    
-    def is_query_related_to_book(self, query: str, threshold: float = 0.4) -> bool:
-        """
-        Detect if the query is related to the book's content.
-        
-        Checks semantic similarity between query and book topics/content.
-        Returns True if query is about trigonometry, heights, distances, angles, etc.
-        Returns False for out-of-book questions.
-        
-        Args:
-            query: The user's question
-            threshold: Minimum similarity to consider query related (default 0.4)
-        
-        Returns:
-            True if query is related to book content
-        """
-        # Book topic keywords and descriptions
-        book_topics = [
-            "trigonometry heights distances angles elevation depression",
-            "line of sight angle of elevation angle of depression",
-            "tower building height shadow distance measurement",
-            "tan sin cos trigonometric ratio",
-            "figure diagram illustration example problem",
-            "applications of trigonometry real world problems"
-        ]
-        
-        # Get query embedding
-        query_embedding = self.embedding_client.get_embedding(query)
-        query_vec = np.array(query_embedding)
-        
-        # Check similarity with book topics
-        for topic in book_topics:
-            topic_embedding = self.embedding_client.get_embedding(topic)
-            topic_vec = np.array(topic_embedding)
-            
-            norm = np.linalg.norm(query_vec) * np.linalg.norm(topic_vec)
-            if norm > 0:
-                similarity = float(np.dot(query_vec, topic_vec) / norm)
-                if similarity >= threshold:
-                    return True
-        
-        # Also check similarity with actual content from the book
-        if self.chunks:
-            # Sample some chunks to check
-            sample_chunks = self.chunks[:min(10, len(self.chunks))]
-            for chunk in sample_chunks:
-                chunk_text = chunk.get('content', '')[:200]
-                if chunk_text:
-                    chunk_embedding = self.embedding_client.get_embedding(chunk_text)
-                    chunk_vec = np.array(chunk_embedding)
-                    
-                    norm = np.linalg.norm(query_vec) * np.linalg.norm(chunk_vec)
-                    if norm > 0:
-                        similarity = float(np.dot(query_vec, chunk_vec) / norm)
-                        if similarity >= threshold:
-                            return True
-        
-        return False
-    
     def expand_to_parent(self, search_results: List[Dict]) -> Dict[str, Any]:
         """
-        PARENT EXPANSION (Small-to-Big Retrieval)
-        
-        Takes search results (small chunks) and expands each to its full parent container.
-        This ensures complete context: if a chunk from Example 1 is found,
-        we return ALL of Example 1's content + assets.
-        
-        Returns:
-            - text_content: Combined text from all unique parent containers
-            - assets: All assets owned by those parents
-            - parent_ids: List of expanded parent IDs
+        PARENT EXPANSION
+        Takes search results -> finds unique parents -> retrieves full context for each.
         """
         seen_parents = set()
         all_text = []
         all_assets = []
-        parent_ids = []
         
-        for result in search_results:
-            parent_id = result.get('parent_id')
+        for res in search_results:
+            parent_id = res.get('parent_id')
+            parent_type = res.get('parent_type')
             
             if not parent_id or parent_id in seen_parents:
                 continue
             
             seen_parents.add(parent_id)
-            parent_ids.append(parent_id)
             
-            # Fetch full parent context using the Box Method
-            parent_context = self.retrieve_structured_context(parent_id)
-            
-            if 'error' not in parent_context:
-                # Add all text from this parent
-                for item in parent_context.get('text_content', []):
-                    all_text.append({
-                        'text': item['text'],
-                        'sequence': item['sequence'],
-                        'parent_id': parent_id,
-                        'parent_title': parent_context.get('title', parent_id)
-                    })
+            # Construct entity_id based on parent_type
+            if parent_type in ['topic', 'example', 'exercise']:
+                context = self.retrieve_structured_context(parent_id)
                 
-                # Add all assets from this parent (strictly scoped)
-                for asset in parent_context.get('assets', []):
-                    if asset not in all_assets:
-                        all_assets.append(asset)
+                if 'error' not in context:
+                    for item in context['text_content']:
+                        all_text.append({
+                            'text': item['text'],
+                            'sequence': item['sequence'],
+                            'parent_id': parent_id
+                        })
+                    all_assets.extend(context['assets'])
         
-        # Sort text by parent, then by sequence within parent
+        # Sort items
         all_text.sort(key=lambda x: (x['parent_id'], x['sequence']))
         
         return {
             'text_content': all_text,
-            'assets': all_assets,
-            'parent_ids': parent_ids
+            'assets': all_assets
         }
     
-    def ask_tutor(self, query: str) -> Dict[str, Any]:
+    # ==================== UI Helpers ====================
+    
+    def get_all_examples(self) -> List[Dict]:
+        """Get all examples from PostgreSQL"""
+        session = self._get_session()
+        try:
+            examples = session.query(Example).order_by(Example.number).all()
+            return [
+                {
+                    'id': e.id,
+                    'number': e.number,
+                    'title': e.title,
+                    'page': e.page_start
+                }
+                for e in examples
+            ]
+        finally:
+            session.close()
+    
+    def get_all_exercises(self) -> List[Dict]:
+        """Get all exercises from PostgreSQL"""
+        session = self._get_session()
+        try:
+            exercises = session.query(Exercise).order_by(Exercise.number).all()
+            return [
+                {
+                    'id': e.id,
+                    'number': e.number,
+                    'page': e.page_start
+                }
+                for e in exercises
+            ]
+        finally:
+            session.close()
+    
+    def get_all_chapters(self) -> List[Dict]:
+        """Get all chapters from PostgreSQL"""
+        session = self._get_session()
+        try:
+            chapters = session.query(Chapter).order_by(Chapter.number).all()
+            return [
+                {
+                    'id': c.id,
+                    'number': c.number,
+                    'name': c.name,
+                    'page_start': c.page_start,
+                    'page_end': c.page_end
+                }
+                for c in chapters
+            ]
+        finally:
+            session.close()
+    
+    # ==================== Main Entry Point ====================
+    
+    def retrieve_relevant_images(self, query: str, top_k: int = 3, score_threshold: float = 0.35) -> List[Dict]:
         """
-        Main entry point for answering questions.
-        Uses scoped retrieval when targeting specific entities.
+        Retrieve relevant images directly using vector search.
+        Returns top_k images if they meet the score_threshold.
         """
-        # Step 1: Detect if query targets a specific entity
-        entity_target = self.detect_entity_target(query)
+        query_embedding = self.embedding_client.get_embedding(query)
         
-        if entity_target:
-            entity_type, entity_id = entity_target
-            
-            # Special handling for figures - return only the targeted figure
-            if entity_type == 'figure':
-                asset_data = self.data.get('assets', {}).get(entity_id, {})
-                if asset_data:
-                    # Use VLM description as context
-                    context_text = f"Figure {asset_data.get('figure_number', entity_id)}:\n{asset_data.get('vlm_description', asset_data.get('caption', 'No description available'))}"
-                    assets = [{
-                        'id': entity_id,
-                        'path': asset_data.get('path'),
-                        'caption': asset_data.get('caption', ''),
-                        'vlm_description': asset_data.get('vlm_description', '')
-                    }]
-                else:
-                    context_text = f"Figure {entity_id} not found."
-                    assets = []
-            else:
-                # Use scoped retrieval for other entity types
-                context = self.retrieve_structured_context(entity_id)
+        # Filter for assets only
+        asset_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="content_type",
+                    match=models.MatchValue(value="asset")
+                )
+            ]
+        )
+        
+        search_result = self.qdrant.query_points(
+            collection_name=self.COLLECTION_NAME,
+            query=query_embedding,
+            query_filter=asset_filter,
+            limit=top_k
+        ).points
+        
+        assets = []
+        for hit in search_result:
+            if hit.score < score_threshold:
+                continue
                 
-                if 'error' in context:
-                    # Fall back to general search
-                    results = self.hybrid_search(query)
-                    context_text = "\n\n".join([r['content'] for r in results])
-                    assets = []
-                else:
-                    # Build context from scoped content
-                    context_text = "\n\n".join([
-                        item['text'] for item in context['text_content']
-                    ])
-                    assets = context['assets']
-                    
-                    # Special handling for questions: fetch referenced figure
-                    if entity_type == 'question':
-                        # Find the question's figure_ref from data
-                        for chapter in self.data.get('chapters', []):
-                            for exercise in chapter.get('exercises', []):
-                                for q in exercise.get('questions', []):
-                                    if q['id'] == entity_id and q.get('figure_ref'):
-                                        fig_num = str(q['figure_ref']).rstrip('.')
-                                        # Find matching asset
-                                        for asset_id, asset_data in self.data.get('assets', {}).items():
-                                            if str(asset_data.get('figure_number')) == fig_num:
-                                                assets.append({
-                                                    'id': asset_id,
-                                                    'path': asset_data.get('path'),
-                                                    'caption': asset_data.get('caption', ''),
-                                                    'vlm_description': asset_data.get('vlm_description', '')
-                                                })
-                                                break
-                                        break
-        else:
-            # General search with PARENT EXPANSION (Small-to-Big)
-            # Step 1: Find relevant chunks (small)
-            search_results = self.hybrid_search(query)
+            payload = hit.payload
+            assets.append({
+                'path': payload.get('path'),
+                'caption': payload.get('text'), # Use description as caption
+                'vlm_description': payload.get('text'),
+                'figure_number': payload.get('figure_number'),
+                'score': hit.score
+            })
             
-            # Step 2: Expand to full parent containers (big)
+        return assets
+
+    def ask_tutor(self, query: str) -> Dict[str, Any]:
+        """Main entry point for answering questions."""
+        # Step 1: Detect Intent
+        intent = self.detect_entity_target(query)
+        
+        assets = []
+        context_text = ""
+        entity_target = None
+        
+        if intent:
+            entity_type, entity_id, sub_id = intent
+            entity_target = (entity_type, entity_id)
+            
+            if entity_type == 'figure':
+                # Direct figure lookup
+                session = self._get_session()
+                try:
+                    asset = session.query(Asset).filter(Asset.path == entity_id).first()
+                    if asset:
+                        asset_dict = self._asset_to_dict(asset)
+                        assets.append(asset_dict)
+                        
+                        # Add VLM description to context so LLM can "see" it
+                        desc = asset.vlm_description or asset.caption or "No description available."
+                        context_text = (
+                            f"User asked about Figure: {asset.figure_number}\n"
+                            f"Image Description (Visible to you): {desc}\n"
+                            "Use this description to explain the figure to the user."
+                        )
+                    else:
+                        context_text = f"Figure {entity_id} not found in database."
+                finally:
+                    session.close()
+            else:
+                # Scoped Retrieval ("box" method)
+                context = self.retrieve_structured_context(entity_id, sub_id)
+                if 'error' in context:
+                    # Fallback to general search
+                    search_results = self.hybrid_search(query)
+                    context_text = "\n\n".join([r['content'] for r in search_results if r.get('content')])
+                else:
+                    context_text = "\n\n".join([t['text'] for t in context['text_content']])
+                    assets = context['assets']
+        else:
+            # General Search + Expansion
+            search_results = self.hybrid_search(query)
             expanded = self.expand_to_parent(search_results)
             
-            # Build context from expanded parent content
             if expanded['text_content']:
-                context_text = "\n\n".join([
-                    f"[{item['parent_title']}]\n{item['text']}" 
-                    for item in expanded['text_content']
-                ])
+                context_text = "\n\n".join([t['text'] for t in expanded['text_content']])
+                # Use strict assets from context first
+                assets = expanded['assets']
             else:
-                # Fallback to raw chunks if expansion fails
-                context_text = "\n\n".join([r['content'] for r in search_results])
+                context_text = "No relevant context found in the book."
             
-            # FIND RELEVANT FIGURES for conceptual queries
-            # Only show figures if query is RELATED to book content
-            if self.is_query_related_to_book(query, threshold=0.4):
-                # In-book concept: use lower threshold to find relevant figures
-                assets = self.find_relevant_figures(query, top_k=3, threshold=0.45)
-            else:
-                # Out-of-book question: no figures
-                assets = []
+            # Additional Top-K Image Retrieval for general queries
+            # Merge with existing assets, up to top_k=3 total
+            # We prioritize scoped assets, then vector-retrieved assets
+            
+            # Deduplicate existing assets by path
+            seen_paths = set(a['path'] for a in assets)
+            
+            # Fetch more if we have less than 3
+            if len(assets) < 3:
+                more_assets = self.retrieve_relevant_images(query, top_k=3)
+                for ma in more_assets:
+                    if ma['path'] not in seen_paths:
+                        assets.append(ma)
+                        seen_paths.add(ma['path'])
+                        if len(assets) >= 3:
+                            break
         
-        # Step 2: Generate answer using LLM
-        system_prompt = """You are a friendly math tutor for young students.
-
-⚠️ ABSOLUTE RULE: Write in 100% PLAIN TEXT. Never use:
-- Square brackets for math: [ ] 
-- Parentheses for variables: ( x )
-- Backslash commands: \\frac, \\sqrt, \\text, \\Rightarrow, etc.
-- Any LaTeX or mathematical markup
-
-CORRECT examples:
-- tan 60° = 87/x₁
-- x₁ = 87/√3 = 29√3 m
-- Distance = 58√3 ≈ 100.5 m
-
-WRONG examples (NEVER do this):
-- [ \\tan 60° = \\frac{87}{x_1} ]
-- ( x_1 )
-- \\Rightarrow
-
-Format:
-
-**Given:** list the known values
-
-**To Find:** what we need
-
-**Solution:**
-Step 1: explanation
-  calculation = result
-  
-Step 2: explanation
-  calculation = result
-
-**Answer:** final value with units"""
-        
-        prompt = f"""Context:
-{context_text}
-
-Question: {query}
-
-Solve this step-by-step in plain text (NO LaTeX). Make it easy for a young student to understand."""
+        # Step 2: Generate Answer
+        system_prompt = (
+            "You are a professional and patient math tutor explaining concepts to a school-level student. "
+            "Follow these rules strictly:\n"
+            "1. Explain concepts simply and clearly.\n"
+            "2. Use standard LaTeX for ALL mathematical notation. "
+            "Use single `$` for inline math (e.g., $x^2$) and double `$$` for block math equations.\n"
+            "3. DO NOT use `(...)` or `[...]` for LaTeX containers.\n"
+            "4. If the question is outside the scope of the provided context, politely mention that it's outside the textbook context."
+        )
+        prompt = f"Context:\n{context_text}\n\nQuestion: {query}"
         
         answer = self.vlm_client.complete_text(prompt, system_prompt)
         
         return {
             "answer": answer,
             "query": query,
-            "assets": assets,  # ONLY scoped assets
+            "assets": assets,
             "entity_target": entity_target
         }
-    
-    def get_all_examples(self) -> List[Dict]:
-        """Get list of all examples for UI display"""
-        examples = []
-        for node_id, data in self.graph.nodes(data=True):
-            if data.get('type') == 'example':
-                examples.append({
-                    'id': node_id,
-                    'number': data.get('number'),
-                    'title': data.get('title'),
-                    'page': data.get('page_start')
-                })
-        return sorted(examples, key=lambda x: x['number'])
-    
-    def get_all_exercises(self) -> List[Dict]:
-        """Get list of all exercises"""
-        exercises = []
-        for node_id, data in self.graph.nodes(data=True):
-            if data.get('type') == 'exercise':
-                exercises.append({
-                    'id': node_id,
-                    'number': data.get('number'),
-                    'page': data.get('page_start')
-                })
-        return exercises
+
+
+# Backward compatibility alias
+RetrievalEngine = HybridRetrievalEngine

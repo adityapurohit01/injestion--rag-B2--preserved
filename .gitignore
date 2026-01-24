@@ -10,9 +10,8 @@ __pycache__/
 *.pyd
 
 # Data files (large, regeneratable)
-# *_hierarchical.json
-# *_graph.json
-
+*_hierarchical.json
+*_graph.json
 
 # IDE
 .vscode/

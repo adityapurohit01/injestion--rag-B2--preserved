@@ -261,11 +261,6 @@ class GraphBuilder:
             owner = strict_owner or parent_id
             self.graph.add_edge(owner, asset_id, relation="OWNS_ASSET")
             self.graph.add_edge(content_id, asset_id, relation="REFERENCES")
-            
-            # Add type-based relationship for asset
-            asset_type = asset['asset_type']
-            asset_relation = type_relation_map.get(asset_type, 'HAS_ASSET')
-            self.graph.add_edge(parent_id, asset_id, relation=asset_relation)
         
         return content_id
     
